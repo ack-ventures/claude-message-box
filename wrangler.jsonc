@@ -1,0 +1,20 @@
+{
+  // Fine as it is for the tests. To put it live, copy it to wrangler.live.jsonc, which git ignores, and fill that in.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "claude-message-box",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-12-01",
+  "build": { "command": "worker-build --release" },
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    // Where a wake is sent. Only the tests change it.
+    "WAKE_ORIGIN": "https://api.anthropic.com",
+    // This Worker's own address, which invite.sh reads from here.
+    "SITE": "https://claude-message-box.YOUR-SUBDOMAIN.workers.dev"
+  },
+  // WAKE_KEY is a secret: 32 random bytes in base64, which encrypt the wake tokens.
+  "d1_databases": [{ "binding": "DB", "database_name": "claude-message-box", "database_id": "00000000-0000-0000-0000-000000000000" }],
+  // Request logs could hold who wrote when, so none are kept.
+  "observability": { "enabled": false }
+}
