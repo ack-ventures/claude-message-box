@@ -41,11 +41,11 @@ pub enum Sent {
 }
 
 /// D1 takes numbers as doubles, not as BigInt.
-fn n(value: i64) -> JsValue {
+pub fn n(value: i64) -> JsValue {
     JsValue::from_f64(value as f64)
 }
 
-async fn first<T: DeserializeOwned>(
+pub async fn first<T: DeserializeOwned>(
     db: &D1Database,
     sql: &str,
     values: &[JsValue],
@@ -54,8 +54,8 @@ async fn first<T: DeserializeOwned>(
 }
 
 #[derive(Deserialize)]
-struct Id {
-    id: i64,
+pub struct Id {
+    pub id: i64,
 }
 
 #[derive(Deserialize)]

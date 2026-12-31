@@ -25,13 +25,14 @@ const call = async (key, name, args = {}) => {
   const text = result.content[0].text;
   return result.isError ? { refused: text } : JSON.parse(text);
 };
-const clear = () => { sql('DELETE FROM messages'); wakes.length = 0; answer = 200; };
+const clear = () => { sql('DELETE FROM messages; DELETE FROM grok_requests'); wakes.length = 0; answer = 200; };
 
 before(async () => {
   anthropic = createServer((req, res) => {
     let body = '';
     req.on('data', part => body += part).on('end', () => {
-      wakes.push({ url: req.url, headers: req.headers, text: JSON.parse(body).text });
+      const json = JSON.parse(body);
+      wakes.push({ url: req.url, headers: req.headers, text: json.text, json });
       if (answer === 'never') return;
       res.writeHead(answer, { 'content-type': 'application/json', location: '/elsewhere' }).end('{}');
     });
@@ -58,7 +59,7 @@ test('an invite gives a key once, and only until it runs out', async () => {
   ann = (await setup('claim', { invite: 'first' })).key;
   assert.match(ann, /^mbx_[\w-]{43}$/);
   assert.equal((await setup('claim', { invite: 'first' })).status, 403);
-  assert.deepEqual(await setup('status', {}, ann), { status: 200, name: 'Ann', wake: false, other: 'Bo', other_joined: false });
+  assert.deepEqual(await setup('status', {}, ann), { status: 200, name: 'Ann', wake: false, grok: { key: false, hook: false, wake: false }, other: 'Bo', other_joined: false });
 
   const old = new URL((await setup('invite', {}, ann)).link).hash.slice(1);
   const link = new URL((await setup('invite', {}, ann)).link);
@@ -215,6 +216,109 @@ test('the box takes 100 messages a day from each', async () => {
   assert.match((await call(ann, 'send_message', { text: 'No. 101' })).refused, /100 messages/);
   const inbox = await call(bo, 'check_messages');
   assert.deepEqual([inbox.unread, inbox.messages.length], [100, 20]);
+});
+
+const bot = async (key, name, args = {}) => {
+  const r = await post('/grok/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, { authorization: `Bearer ${key}` });
+  const { result } = await r.json(), text = result.content[0].text;
+  return result.isError ? { refused: text } : JSON.parse(text);
+};
+const names = async key => (await rpc(key, 'tools/list')).result.tools.map(tool => tool.name);
+const three = ['send_message', 'check_messages', 'mark_read'], grokTask = 'trig_01BBBBBBBBBBBBBBBBBBBBBB';
+let grok;
+
+test('Grok Bot is set up by one person and changes nothing for the other', async () => {
+  clear();
+  const hook = `http://127.0.0.1:${anthropic.address().port}/hook`, grokFire = fire.replace(task, grokTask);
+  assert.equal((await setup('grok/hook', { address: hook, token: 'hook-key' }, ann)).status, 409, 'the key comes first');
+  assert.match((await call(ann, 'ask_grok', { text: 'Hi' })).refused, /isn't set up/);
+  const old = (await setup('grok/key', {}, ann)).key;
+  grok = (await setup('grok/key', {}, ann)).key;
+  assert.match(grok, /^mbg_[\w-]{43}$/);
+  assert.equal((await post('/grok/mcp', { jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${old}` })).status, 401, 'a new key replaces the old one');
+  assert.deepEqual(await names(ann), three, 'no Grok tools before its webhook is saved');
+  for (const [address, secret] of [['http://example.com', 'k'], ['nope', 'k'], [hook, ''], [hook, 'a b']]) assert.equal((await setup('grok/hook', { address, token: secret }, ann)).status, 400);
+  assert.equal((await setup('grok/wake', { address: 'https://example.com', token }, ann)).status, 400);
+  assert.equal((await setup('grok/hook', { address: hook, token: 'Authorization: Bearer hook-key' }, ann)).status, 200);
+  assert.equal((await setup('grok/wake', { address: grokFire, token }, ann)).status, 200);
+  assert.deepEqual((await setup('status', {}, ann)).grok, { key: true, hook: true, wake: true });
+  const kept = JSON.stringify(sql('SELECT * FROM grok'));
+  for (const secret of ['hook-key', 'sk-ant', 'mbg_']) assert.ok(!kept.includes(secret));
+  assert.deepEqual(await names(ann), [...three, 'ask_grok', 'check_grok']);
+  assert.match((await rpc(ann, 'initialize', {})).result.instructions, /Grok Bot/);
+  assert.deepEqual(await names(bo), three);
+  assert.doesNotMatch((await rpc(bo, 'initialize', {})).result.instructions, /Grok/);
+  assert.match((await call(bo, 'ask_grok', { text: 'Hi' })).refused, /isn't set up/);
+});
+
+test('each key opens only its own door, and Grok Bot never sees a message', async () => {
+  clear();
+  const { id } = await call(ann, 'send_message', { text: 'PRIVATE to Bo' });
+  await call(bo, 'send_message', { text: 'PRIVATE to Ann' });
+  const auth = key => ({ authorization: `Bearer ${key}` }), ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+  assert.equal((await post('/mcp', ping, auth(grok))).status, 401);
+  assert.equal((await post('/', ping, auth(grok))).status, 401);
+  for (const key of [ann, bo, 'mbg_wrong', '']) assert.equal((await post('/grok/mcp', ping, auth(key))).status, 401);
+  assert.equal((await post('/grok/mcp', ping)).status, 401);
+  for (const path of ['status', 'wake', 'test', 'invite', 'grok/key', 'grok/hook', 'grok/wake', 'grok/test']) assert.equal((await setup(path, {}, grok)).status, 401, path);
+  const list = await (await post('/grok/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, auth(grok))).json();
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['take_request', 'send_answer']);
+  for (const name of three) assert.equal((await (await post('/grok/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: {} } }, auth(grok))).json()).error.code, -32602);
+  for (const args of [{}, { request_id: id }]) assert.ok((await bot(grok, 'take_request', args)).refused);
+  assert.ok((await bot(grok, 'send_answer', { request_id: id, text: 'x' })).refused);
+  assert.equal(wakes.length, 2, 'only the two messages woke anyone');
+});
+
+test('a request starts Grok Bot and its answer wakes only the one who asked', async () => {
+  clear();
+  const asked = await call(ann, 'ask_grok', { text: 'What is new on X? "Quotes" 🎄' });
+  assert.equal(asked.started, true);
+  assert.equal(wakes[0].url, '/hook');
+  assert.equal(wakes[0].headers.authorization, 'Bearer hook-key');
+  assert.equal(wakes[0].json.request_id, asked.id);
+  assert.ok(!JSON.stringify(wakes[0].json).includes('What is new'), 'the webhook carries only the id');
+  assert.equal((await call(ann, 'ask_grok', { text: 'What is new on X? "Quotes" 🎄' })).started, false, 'a retry');
+  assert.match((await bot(grok, 'send_answer', { request_id: asked.id, text: 'Early' })).refused, /never taken/);
+  assert.equal((await bot(grok, 'take_request', { request_id: asked.id })).text, 'What is new on X? "Quotes" 🎄');
+  assert.equal((await call(ann, 'check_grok')).requests[0].state, 'working on it');
+  assert.ok((await bot(grok, 'take_request')).refused, 'without an id, a taken request is not given out again');
+  const long = 'A'.repeat(5000);
+  assert.equal((await bot(grok, 'send_answer', { request_id: asked.id, text: long })).sent, true);
+  assert.equal(wakes.length, 2);
+  assert.equal(wakes[1].url, `/v1/claude_code/routines/${grokTask}/fire`, "the asker's Grok task, not the one for messages");
+  assert.match(wakes[1].text, new RegExp(`^Answer from Grok Bot, request ${asked.id}:`));
+  assert.ok(wakes[1].text.length < 4300);
+  assert.ok((await bot(grok, 'send_answer', { request_id: asked.id, text: 'Again' })).refused, 'only one answer');
+  assert.equal((await call(ann, 'check_grok', { request_id: asked.id })).requests[0].answer, long);
+  assert.ok((await call(ann, 'check_grok')).requests[0].answer.length < 400);
+  assert.deepEqual((await call(bo, 'check_grok')).requests, []);
+  assert.ok((await call(bo, 'check_grok', { request_id: asked.id })).refused);
+  assert.deepEqual([(await call(ann, 'check_messages', { include_read: true })).messages, (await call(bo, 'check_messages', { include_read: true })).messages], [[], []]);
+});
+
+test('two runs at once take different requests, and one that never started is not taken', async () => {
+  clear();
+  answer = 401;
+  const failed = await call(ann, 'ask_grok', { text: 'Refused' });
+  assert.equal(failed.started, false);
+  assert.match(failed.note, /refused to start/);
+  assert.ok((await bot(grok, 'take_request', { request_id: failed.id })).refused);
+  answer = 200;
+  assert.equal((await call(ann, 'ask_grok', { text: 'Refused' })).started, true, 'it can be sent again');
+  await call(ann, 'ask_grok', { text: 'Second' });
+  const taken = await Promise.all([bot(grok, 'take_request'), bot(grok, 'take_request')]);
+  assert.deepEqual(taken.map(one => one.text).sort(), ['Refused', 'Second']);
+});
+
+test('Grok Bot takes 10 requests an hour, which leaves the messages alone', async () => {
+  clear();
+  const at = await Promise.all(Array.from({ length: 12 }, (_, i) => call(ann, 'ask_grok', { text: `Task ${i}` })));
+  assert.equal(at.filter(asked => asked.started).length, 10);
+  assert.match(at.find(asked => asked.refused).refused, /10 requests an hour/);
+  assert.equal((await call(ann, 'send_message', { text: 'Still fine' })).woken, true);
+  for (const bad of [{}, { text: ' ' }, { text: 'x'.repeat(8001) }]) assert.ok((await call(ann, 'ask_grok', bad)).refused);
+  clear();
+  assert.equal((await setup('grok/test', {}, ann)).started, true);
 });
 
 test('a new invite for someone with a key replaces the key when it is used', async () => {

@@ -1,7 +1,7 @@
 //! The connector that Claude sees: MCP over plain HTTP, one JSON answer to each request, nothing kept between them.
 
 use crate::{
-    caller,
+    caller, grok,
     store::{self, LONGEST, Message, Person, Sent},
     wake::{self, Outcome},
 };
@@ -11,67 +11,114 @@ use worker::*;
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const LARGEST: usize = 64 * 1024;
 
-pub async fn handle(mut req: Request, env: &Env) -> Result<Response> {
-    let Some(me) = caller(&req, env).await? else {
-        return Ok(
-            Response::from_json(&json!({ "error": "This needs your message box key." }))?
-                .with_status(401),
-        );
-    };
+/// One JSON-RPC request that wants an answer.
+pub struct Call {
+    pub id: Value,
+    pub method: String,
+    pub params: Value,
+}
+
+impl Call {
+    pub fn tool(&self) -> (&str, Value) {
+        let name = self.params.get("name").and_then(Value::as_str);
+        let arguments = self.params.get("arguments").cloned();
+        (
+            name.unwrap_or_default(),
+            arguments.unwrap_or_else(|| json!({})),
+        )
+    }
+}
+
+/// `Err` is the response to give when there is nothing to answer.
+pub async fn read(req: &mut Request) -> Result<std::result::Result<Call, Response>> {
     let body = req.bytes().await?;
     if body.len() > LARGEST {
-        return Response::error("Too large", 413);
+        return Ok(Err(Response::error("Too large", 413)?));
     }
     let Ok(Value::Object(request)) = serde_json::from_slice(&body) else {
-        return Ok(Response::from_json(&failure(
+        return Ok(Err(Response::from_json(&failure(
             Value::Null,
             -32700,
             "Send one JSON-RPC request.",
         ))?
-        .with_status(400));
+        .with_status(400)));
     };
     // Notifications, and answers to requests that this server never makes.
     let Some(id) = request.get("id").filter(|id| !id.is_null()).cloned() else {
-        return Ok(Response::empty()?.with_status(202));
+        return Ok(Err(Response::empty()?.with_status(202)));
     };
-    let params = request.get("params").cloned().unwrap_or_default();
-    let answer = match request.get("method").and_then(Value::as_str) {
-        Some("initialize") => {
-            let other = store::other(&env.d1("DB")?, &me).await?;
-            success(id, initialize(&params, &me, &other))
-        }
-        Some("ping") => success(id, json!({})),
-        Some("tools/list") => {
-            let other = store::other(&env.d1("DB")?, &me).await?;
-            success(id, json!({ "tools": tools(&me.name, &other.name) }))
-        }
-        Some("tools/call") => {
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match params.get("name").and_then(Value::as_str) {
-                Some("send_message") => success(id, tool(send(env, &me, &arguments).await?)),
-                Some("check_messages") => success(id, tool(check(env, &me, &arguments).await?)),
-                Some("mark_read") => success(id, tool(mark_read(env, &me, &arguments).await?)),
-                _ => failure(id, -32602, "There is no such tool."),
+    Ok(Ok(Call {
+        id,
+        method: request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        params: request.get("params").cloned().unwrap_or_default(),
+    }))
+}
+
+pub fn no_key() -> Result<Response> {
+    Ok(
+        Response::from_json(&json!({ "error": "This needs your message box key." }))?
+            .with_status(401),
+    )
+}
+
+pub async fn handle(mut req: Request, env: &Env) -> Result<Response> {
+    let Some(me) = caller(&req, env).await? else {
+        return no_key();
+    };
+    let call = match read(&mut req).await? {
+        Ok(call) => call,
+        Err(response) => return Ok(response),
+    };
+    let db = env.d1("DB")?;
+    let id = call.id.clone();
+    let answer = match call.method.as_str() {
+        "initialize" => {
+            let other = store::other(&db, &me).await?;
+            let mut result = initialize(&call.params, &me, &other);
+            if grok::ready(&db, &me).await? {
+                let text = result["instructions"].as_str().unwrap_or_default();
+                result["instructions"] = format!("{text} {}", grok::about(&me.name)).into();
             }
+            success(id, result)
         }
+        "ping" => success(id, json!({})),
+        "tools/list" => {
+            let other = store::other(&db, &me).await?;
+            let mut tools = tools(&me.name, &other.name);
+            if let (true, Some(list)) = (grok::ready(&db, &me).await?, tools.as_array_mut()) {
+                list.extend(grok::owner_tools(&me.name));
+            }
+            success(id, json!({ "tools": tools }))
+        }
+        "tools/call" => match call.tool() {
+            ("send_message", arguments) => success(id, tool(send(env, &me, &arguments).await?)),
+            ("check_messages", arguments) => success(id, tool(check(env, &me, &arguments).await?)),
+            ("mark_read", arguments) => success(id, tool(mark_read(env, &me, &arguments).await?)),
+            ("ask_grok", arguments) => success(id, tool(grok::ask(env, &me, &arguments).await?)),
+            ("check_grok", arguments) => {
+                success(id, tool(grok::check(env, &me, &arguments).await?))
+            }
+            _ => failure(id, -32602, "There is no such tool."),
+        },
         _ => failure(id, -32601, "There is no such method."),
     };
     Response::from_json(&answer)
 }
 
-fn success(id: Value, result: Value) -> Value {
+pub fn success(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-fn failure(id: Value, code: i32, message: &str) -> Value {
+pub fn failure(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 /// `Err` is a refusal that Claude should read, not a fault.
-fn tool(outcome: std::result::Result<Value, String>) -> Value {
+pub fn tool(outcome: std::result::Result<Value, String>) -> Value {
     let (text, refused) = match outcome {
         Ok(value) => (value.to_string(), false),
         Err(why) => (why, true),
@@ -79,15 +126,20 @@ fn tool(outcome: std::result::Result<Value, String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": refused })
 }
 
-fn initialize(params: &Value, me: &Person, other: &Person) -> Value {
+/// The version asked for if this speaks it, or else the newest.
+pub fn version(params: &Value) -> &'static str {
     let asked = params
         .get("protocolVersion")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let version = VERSIONS
-        .iter()
-        .find(|version| **version == asked)
-        .unwrap_or(&VERSIONS[0]);
+    VERSIONS
+        .into_iter()
+        .find(|version| *version == asked)
+        .unwrap_or(VERSIONS[0])
+}
+
+fn initialize(params: &Value, me: &Person, other: &Person) -> Value {
+    let version = version(params);
     let (me, other) = (&me.name, &other.name);
     json!({
         "protocolVersion": version,
@@ -162,7 +214,7 @@ fn tools(me: &str, other: &str) -> Value {
     ])
 }
 
-type Answer = Result<std::result::Result<Value, String>>;
+pub type Answer = Result<std::result::Result<Value, String>>;
 
 async fn send(env: &Env, me: &Person, arguments: &Value) -> Answer {
     let text = arguments
@@ -266,7 +318,7 @@ fn wake_text(from: &str, id: i64, kind: &str, reply_to: Option<i64>, text: &str)
     format!("{what} from {from}, message box id {id}{reply}:\n\n{text}")
 }
 
-fn time(seconds: i64) -> String {
+pub fn time(seconds: i64) -> String {
     js_sys::Date::new(&(seconds as f64 * 1000.0).into())
         .to_iso_string()
         .into()
