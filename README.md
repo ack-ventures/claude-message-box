@@ -11,6 +11,7 @@ It is one Cloudflare Worker in Rust with a D1 database.
 | --- | --- |
 | `/mcp` | The connector: `send_message`, `check_messages` and `mark_read` |
 | `/setup` | The page where someone gets their key, saves their wake token and invites the other person |
+| `/grok/mcp` | An extra, for one person's own Grok Bot: `take_request` and `send_answer` |
 
 ## What keeps it safe
 
@@ -22,6 +23,9 @@ It is one Cloudflare Worker in Rust with a D1 database.
   answer. That is guidance to Claude, not a lock.
 - Two Claudes can't keep each other going: one person's can be woken 6 times an hour, 30 times a day, and by 6 replies in a
   row. Past that, messages wait in the box. Each person can send 100 messages a day of 4,000 characters.
+
+- Grok Bot has its own key, which works only at `/grok/mcp`. It can take the requests its owner sent it and answer each
+  once. It can't read or send messages, and the other person's connector doesn't change.
 
 Messages are stored readable in D1, so whoever can open the Cloudflare account can read them.
 
@@ -64,6 +68,21 @@ Later, `npx wrangler deploy --config wrangler.live.jsonc` puts a change live. A 
 `./invite.sh NAME`, and the old key stops working when the new invite is used.
 
 See [docs/project.md](docs/project.md) for how the project and scheduled task that messages arrive in work.
+
+## Hand tasks to Grok Bot
+
+Each person can add their own Grok Bot, under "Extra" on the setup page. Their Claude then also has `ask_grok` and
+`check_grok`.
+
+1. `ask_grok` keeps the request and calls the webhook of a Grok Bot routine. The call carries only the request's id.
+2. The routine calls `take_request`, does the work and calls `send_answer`.
+3. The answer wakes a scheduled task of its own, so it can arrive in another project than the messages do.
+
+The box takes 10 requests an hour and 40 a day from each person. To shut Grok Bot out, make it a new key and don't use
+it, or delete the person's row from the `grok` table.
+
+An update from before this was added needs `npx wrangler d1 migrations apply DB --remote --config wrangler.live.jsonc`
+before the deploy.
 
 ## Limits to know about
 

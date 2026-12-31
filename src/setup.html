@@ -68,6 +68,48 @@
     <button class="quiet" id="copy-link" data-copy="link" hidden>Copy link</button>
     <p class="say" id="invite-say" role="status"></p>
   </section>
+  <section>
+    <h2>Extra: hand tasks to your Grok Bot</h2>
+    <p>Your Claude can start your Grok Bot, and its answer comes back to your Claude. Grok Bot gets a key of its own, which can't read your messages. Skip this if you don't use Grok Bot.</p>
+    <button class="quiet" id="grok-open">Set up Grok Bot</button>
+    <p class="say" id="grok-say" role="status"></p>
+    <div id="grok" hidden>
+      <h2>a. Connect Grok Bot to the box</h2>
+      <p id="grok-had" hidden>Grok Bot already has a key. Making a new one stops the old one.</p>
+      <button id="grok-make">Make Grok Bot's key</button>
+      <div id="grok-made" hidden>
+        <p>In the Grok Bot desktop app, open <b>Connect apps</b>, choose <b>Add a custom connector</b> at the bottom, name it "Message box" and pick <b>Remote HTTPS</b>. Enter this Server URL:</p>
+        <input id="grok-address" readonly aria-label="Server URL">
+        <button class="quiet" data-copy="grok-address">Copy address</button>
+        <p>Under HTTP headers, add <b>Authorization</b> with this value. It is shown only now.</p>
+        <input id="grok-key" readonly aria-label="Authorization header value">
+        <button class="quiet" data-copy="grok-key">Copy value</button>
+      </div>
+      <h2>b. Make its routine</h2>
+      <p>Send this to Grok Bot:</p>
+      <textarea id="grok-words" readonly rows="6" aria-label="What to send to Grok Bot"></textarea>
+      <button class="quiet" data-copy="grok-words">Copy</button>
+      <p>Then click the Bot's name, open the new routine, and copy its webhook's URL and key here.</p>
+      <label for="hook">Webhook URL</label>
+      <input id="hook" autocomplete="off" placeholder="https://…">
+      <label for="hook-key">Webhook key</label>
+      <input id="hook-key" type="password" autocomplete="off">
+      <button id="hook-save">Save</button>
+      <p class="say" id="hook-say" role="status"></p>
+      <h2>c. Let its answers wake your Claude</h2>
+      <p>This needs a scheduled task of its own, in the project where you want the answers. In <a href="https://claude.ai/code/routines" target="_blank" rel="noreferrer">your scheduled tasks</a>, open it and choose Edit. Under Trigger, click +, choose API, then Generate token.</p>
+      <label for="grok-task">Fire URL</label>
+      <input id="grok-task" autocomplete="off" placeholder="https://api.anthropic.com/…/fire">
+      <label for="grok-token">Token</label>
+      <input id="grok-token" type="password" autocomplete="off" placeholder="sk-ant-…">
+      <button id="grok-save">Save</button>
+      <p class="say" id="grok-wake-say" role="status"></p>
+      <h2>d. Try it</h2>
+      <p>This sends Grok Bot a real request. If Grok Bot asks whether it may use the box, choose <b>Always allow</b>, since a question like that runs out after 30 minutes.</p>
+      <button id="grok-test" class="quiet">Send a test</button>
+      <p class="say" id="grok-test-say" role="status"></p>
+    </div>
+  </section>
 </div>
 <script>
   const $ = id => document.getElementById(id);
@@ -116,6 +158,12 @@ This task passes a message from ${other} to ${me} in this project's chat. The me
 
 Tell me when both are done.`;
 
+  const grokWords = me => `Please create a routine named "Message box" with a webhook trigger and nothing else that starts it. Give it this instruction:
+
+${me} has sent you a request through the Message box connector. The webhook's body has its request_id. Call take_request with that request_id, or without one if you can't see it. If it says that nothing is waiting, stop. Otherwise do what the request asks, then call send_answer once with the request_id and the result, complete by itself and with links where they help. If you can't finish, or you need something from ${me}, say so with send_answer, so that ${me} always hears back. ${me} doesn't read this chat, so don't only answer here.
+
+Then tell me when it's done.`;
+
   async function show() {
     const me = await ask('status', {}, 'start-say');
     if (!me) return;
@@ -126,6 +174,10 @@ Tell me when both are done.`;
     $('test').disabled = !me.wake;
     if (me.wake) $('wake-say').textContent = 'Waking is set up. Saving again replaces it.';
     $('words').value = words(me.name, me.other);
+    $('grok-words').value = grokWords(me.name);
+    $('grok-had').hidden = !me.grok.key;
+    if (me.grok.hook) $('hook-say').textContent = 'The webhook is set up. Saving again replaces it.';
+    if (me.grok.wake) $('grok-wake-say').textContent = 'Waking is set up. Saving again replaces it.';
     $('invite').hidden = me.other_joined;
     $('invite-title').textContent = '4. Invite ' + me.other;
     return 'stay off';
@@ -169,6 +221,31 @@ Tell me when both are done.`;
     $('link').value = answer.link;
     $('link').hidden = $('copy-link').hidden = false;
     $('invite-say').textContent = 'It works once, within ' + answer.days + ' days. A new link replaces this one.';
+  });
+  on('grok-open', async () => { $('grok').hidden = false; $('grok-open').hidden = true; });
+  on('grok-make', async () => {
+    const answer = await ask('grok/key', {}, 'grok-say');
+    if (!answer) return;
+    $('grok-address').value = location.origin + '/grok/mcp';
+    $('grok-key').value = 'Bearer ' + answer.key;
+    $('grok-made').hidden = false;
+    return 'stay off';
+  });
+  on('hook-save', async () => {
+    const answer = await ask('grok/hook', { address: $('hook').value, token: $('hook-key').value }, 'hook-say');
+    if (!answer) return;
+    $('hook-key').value = '';
+    $('hook-say').textContent = 'Saved.';
+  });
+  on('grok-save', async () => {
+    const answer = await ask('grok/wake', { address: $('grok-task').value, token: $('grok-token').value }, 'grok-wake-say');
+    if (!answer) return;
+    $('grok-token').value = '';
+    $('grok-wake-say').textContent = 'Saved.';
+  });
+  on('grok-test', async () => {
+    const answer = await ask('grok/test', {}, 'grok-test-say');
+    if (answer) $('grok-test-say').textContent = answer.note;
   });
   for (const button of document.querySelectorAll('[data-copy]')) button.addEventListener('click', async () => {
     const field = $(button.dataset.copy);
